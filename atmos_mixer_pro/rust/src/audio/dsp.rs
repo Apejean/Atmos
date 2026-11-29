@@ -11,7 +11,26 @@ pub mod dsp_utils {
     // 초기반사음 전용 링버퍼 크기: 48kHz 기준 200ms. DELAY_BUFFER_SIZE(1초, 메인 시간정렬용) 관례를
     // 그대로 따르되 용도(1차 반사만)에 맞게 축소. acoustic::EARLY_REFLECTION_MAX_DELAY_MS와 정합.
     pub const EARLY_REFLECTION_BUFFER_SIZE: usize = 9600;
-    
+    /// 반사 믹스가 0에서 올라갈 때 탭 고역 셸프를 다시 데우는 길이(48kHz 기준 샘플). 셸프(2kHz)는 지난 입력을 빨리
+    /// 잊어서 늘 처리한 것과의 출력 차이가 64샘플이면 약 3e-7, 128샘플이면 약 3e-8 이하다(`test_early_ref_zero_mix_skip`,
+    /// 2026-11-30). 믹스를 올리는 순간 한 번만 돌므로 128로 둔다. 표본율이 높으면 그만큼 늘린다([early_ref_rewarm_len]).
+    const EARLY_REF_REWARM_SAMPLES: usize = 128;
+
+    /// 표본율 `fs`에서 다시 데우는 길이. 셸프가 잊는 시간은 같으므로 표본 수를 표본율에 비례해 늘린다(반사 버퍼 절반까지).
+    #[inline(always)]
+    fn early_ref_rewarm_len(fs: f32) -> usize {
+        ((EARLY_REF_REWARM_SAMPLES as f32 * fs / 48_000.0).ceil() as usize)
+            .clamp(EARLY_REF_REWARM_SAMPLES, EARLY_REFLECTION_BUFFER_SIZE / 2)
+    }
+
+    /// 반사 버퍼에서 `delay_ms` 앞의 표본을 읽는다(`write_idx`는 지금 샘플을 쓴 자리).
+    #[inline(always)]
+    fn early_ref_read(buf: &[f32], write_idx: usize, delay_ms: f32, fs: f32) -> f32 {
+        let delay_samples =
+            (delay_ms / 1000.0 * fs).clamp(0.0, (EARLY_REFLECTION_BUFFER_SIZE - 1) as f32) as usize;
+        buf[(write_idx + EARLY_REFLECTION_BUFFER_SIZE - delay_samples) % EARLY_REFLECTION_BUFFER_SIZE]
+    }
+
     #[derive(Clone)]
     pub struct EqFilterState {
         pub enabled: bool,
@@ -168,6 +187,33 @@ pub mod dsp_utils {
             }
             input + (filtered - input) * self.wet
         }
+
+        /// 0을 넣으면 출력이 0이고 상태가 바뀌지 않는가(무음 채널 DSP 건너뛰기 판단용). 꺼져서 바로 통과하는 칸은
+        /// 상태를 건드리지 않으니 늘 참이다. 켜진 칸은 스무딩(주파수·게인·Q·켜짐·컷 기울기)이 끝나고 필터 상태가 0이어야
+        /// 한다 — `process`는 차이가 문턱 아래여도 목표로 붙이므로(상태가 바뀐다) 정확히 같아야 한다.
+        pub fn is_idle(&self) -> bool {
+            let target_wet = if self.enabled { 1.0 } else { 0.0 };
+            if self.wet <= 0.0 && target_wet <= 0.0 {
+                return true;
+            }
+            let settled = self.wet == target_wet
+                && self.current_freq == self.target_freq
+                && self.current_gain == self.target_gain
+                && self.current_q == self.target_q
+                && self.filter.is_zero();
+            if !settled {
+                return false;
+            }
+            if matches!(self.filter_type, EqType::LowCut | EqType::HighCut) {
+                self.slope_w == Self::slope_onehot(self.slope)
+                    && self.cut18_pole.is_zero()
+                    && self.cut18_svf.is_zero()
+                    && self.cut24_a.is_zero()
+                    && self.cut24_b.is_zero()
+            } else {
+                true
+            }
+        }
     }
     
     #[derive(Clone)]
@@ -206,6 +252,11 @@ pub mod dsp_utils {
             
             self.x1 = input;
             output
+        }
+
+        /// 상태가 0인가(0을 넣으면 출력 0, 상태 그대로). `r`은 `process`마다 다시 정하므로 보지 않는다.
+        pub fn is_zero(&self) -> bool {
+            self.x1 == 0.0 && self.y1 == 0.0
         }
     }
     
@@ -289,6 +340,17 @@ pub mod dsp_utils {
             crate::audio::acoustic::MAX_EARLY_REFLECTION_TAPS],
         pub target_early_ref_mix: f32,
         pub current_early_ref_mix: f32,
+        /// 반사 믹스가 지금도 목표도 0인 동안 탭 6개의 버퍼 읽기·고역 셸프를 건너뛸지(기본 켬). 끄면 예전처럼 매 샘플
+        /// 처리한다(시험·벤치 비교용). 설계 `docs/superpowers/specs/2026-11-29-silent-channel-dsp-skip-design.md` 4절 A.
+        pub early_ref_skip: bool,
+        /// 탭 처리를 건너뛴 샘플 수(시험·벤치용).
+        pub early_ref_skipped: u64,
+        /// 직전 샘플에서 탭 처리를 건너뛰었는가. 믹스가 0에서 올라가는 첫 샘플에 셸프를 다시 데운다.
+        early_ref_was_skipping: bool,
+        /// 지연 버퍼·반사 버퍼에 0만 쓴 연속 샘플 수. 버퍼 길이 이상이면 그 버퍼는 모두 0이다
+        /// (무음 채널 DSP 건너뛰기 판단용, 설계 4절 B). 새 버퍼는 0이라 길이에서 시작한다.
+        delay_zero_run: usize,
+        early_ref_zero_run: usize,
     }
     
     impl Default for ChannelDspState {
@@ -337,6 +399,88 @@ pub mod dsp_utils {
                 tap_hf_shelf: std::array::from_fn(|_| crate::audio::svf::SvfFilter::new()),
                 target_early_ref_mix: 0.0,
                 current_early_ref_mix: 0.0,
+                early_ref_skip: true,
+                early_ref_skipped: 0,
+                early_ref_was_skipping: false,
+                delay_zero_run: DELAY_BUFFER_SIZE,
+                early_ref_zero_run: EARLY_REFLECTION_BUFFER_SIZE,
+            }
+        }
+
+        /// 0을 넣으면 출력이 0이고 상태가 (쓰기 위치·카운터 말고는) 바뀌지 않는가 — 무음 채널 DSP 건너뛰기의 조건
+        /// (설계 `docs/superpowers/specs/2026-11-29-silent-channel-dsp-skip-design.md` 4절 B). 버퍼·필터 상태가 모두 0이고
+        /// 모든 스무딩이 목표에 닿아 있어야 한다. `process`는 차이가 문턱 아래면 목표로 붙이므로(상태가 바뀐다) 그런 값은
+        /// 정확히 같아야 하고, 문턱 위에서만 움직이는 값(지연·탭 지연·EQ 띠)은 `process`와 같은 문턱으로 본다.
+        /// 블록마다 한 번 부른다. 할당 없음.
+        pub fn is_idle(&self) -> bool {
+            if self.delay_zero_run < DELAY_BUFFER_SIZE
+                || self.early_ref_zero_run < EARLY_REFLECTION_BUFFER_SIZE
+                || !self.dc_blocker.is_zero()
+                || self.current_gain_linear != self.target_gain_linear
+                || self.delay_xfade < 1.0
+                || (self.target_delay_ms - self.current_delay_ms).abs() > 0.01
+            {
+                return false;
+            }
+            let target_polarity = if self.phase_invert { -1.0 } else { 1.0 };
+            if self.current_polarity != target_polarity {
+                return false;
+            }
+            let er_target = if self.mute_room_effects { 0.0 } else { self.target_early_ref_mix };
+            let send_target = if self.mute_room_effects { 0.0 } else { self.target_reverb_send };
+            if self.current_early_ref_mix != er_target || self.current_reverb_send != send_target {
+                return false;
+            }
+            // EQ 띠 스무딩(smooth_eq_step)이 건너뛰는 조건과 같다.
+            const EPS_F: f32 = 1e-3;
+            for (c, t) in self.current_bands.iter().zip(self.target_bands.iter()) {
+                if c.enabled != t.enabled
+                    || c.filter_type != t.filter_type
+                    || c.slope_db_per_oct != t.slope_db_per_oct
+                    || (t.freq - c.freq).abs() >= EPS_F
+                    || (t.gain - c.gain).abs() >= EPS_F
+                    || (t.q_factor - c.q_factor).abs() >= EPS_F
+                {
+                    return false;
+                }
+            }
+            if !self.eq_filters.iter().all(|f| f.is_idle()) {
+                return false;
+            }
+            for (ti, tap) in self.taps.iter().enumerate() {
+                if self.tap_xfade[ti] < 1.0
+                    || (tap.target_delay_ms - tap.current_delay_ms).abs() > 0.001
+                    || tap.current_gain != tap.target_gain
+                    || tap.current_hf_shelf_db != tap.target_hf_shelf_db
+                {
+                    return false;
+                }
+            }
+            // 마지막 샘플에서 탭 건너뛰기(A)를 했으면 셸프는 쓰이지 않는다(믹스를 올릴 때 다시 데운다). 비어 있는 동안은 믹스·탭
+            // 지연이 그대로라 그 판단도 그대로다.
+            let shelves_unused = self.early_ref_was_skipping;
+            if !shelves_unused && !self.tap_hf_shelf.iter().all(|s| s.is_zero()) {
+                return false;
+            }
+            // 꺼진 리버브는 process_mono가 바로 돌려주어 상태를 건드리지 않는다.
+            let reverb_active = self.reverb.is_enabled && self.reverb.mix > 0.0;
+            !reverb_active || self.reverb.is_idle()
+        }
+
+        /// `is_idle`일 때 0을 n개 넣은 것과 같게 쓰기 위치·카운터만 넘긴다(출력은 모두 0). 할당 없음.
+        pub fn skip_silent(&mut self, n: usize) {
+            self.eq_smooth_counter =
+                ((self.eq_smooth_counter as usize + n) % EQ_SMOOTH_INTERVAL as usize) as u32;
+            self.delay_write_idx = (self.delay_write_idx + n) % DELAY_BUFFER_SIZE;
+            self.early_ref_write_idx = (self.early_ref_write_idx + n) % EARLY_REFLECTION_BUFFER_SIZE;
+            self.delay_zero_run = self.delay_zero_run.saturating_add(n);
+            self.early_ref_zero_run = self.early_ref_zero_run.saturating_add(n);
+            // 탭 건너뛰기(A) 판단은 비어 있는 동안 바뀌지 않으므로 마지막 샘플의 판단을 그대로 둔다.
+            if self.early_ref_was_skipping {
+                self.early_ref_skipped += n as u64;
+            }
+            if self.reverb.is_enabled && self.reverb.mix > 0.0 {
+                self.reverb.skip_silent(n);
             }
         }
     
@@ -444,10 +588,12 @@ pub mod dsp_utils {
                     if df.abs() < EPS_F || c.freq <= 0.0 || t_freq <= 0.0 {
                         c.freq = t_freq;
                     } else {
-                        c.freq *= (t_freq / c.freq).powf(COEF);
-                        if (t_freq - c.freq).abs() < EPS_F {
-                            c.freq = t_freq;
-                        }
+                        let next = c.freq * (t_freq / c.freq).powf(COEF);
+                        // 남은 비율이 f32 한 칸보다 작아 곱해도 그대로면 목표에 붙인다. 예전에는 약 1kHz 위 띠가 목표
+                        // 바로 앞(2kHz면 0.002Hz)에서 멈춰 64샘플마다 같은 계산을 되풀이했고, 무음 채널 DSP 건너뛰기가
+                        // 스무딩이 끝났다고 보지 못했다(2026-11-30). 필터 쪽은 0.1Hz 아래 차이를 계수 재계산 없이 붙이므로
+                        // 소리는 같다.
+                        c.freq = if next == c.freq || (t_freq - next).abs() < EPS_F { t_freq } else { next };
                     }
 
                     c.gain += dg * COEF;
@@ -501,6 +647,62 @@ pub mod dsp_utils {
             }
         }
 
+        /// 모든 탭이 다시 데우기에 쓸 지난 표본을 반사 버퍼에 남겨 두는가: 탭이 읽는 가장 먼 자리(지금·목표 지연, 크로스페이드
+        /// 중이면 옛 지연)에 다시 데우는 길이를 더해도 버퍼(9,600표본) 안이다. 아니면 탭 건너뛰기(A)를 하지 않는다 — 덮어써진
+        /// 표본으로는 셸프를 맞출 수 없다(48kHz에서 약 197ms 넘는 탭, 2026-11-30 코드 리뷰 지적). 목표도 보므로 탭을 먼 자리로
+        /// 옮기라는 값이 들어오면 크로스페이드를 시작하기 전(지난 표본이 남아 있을 때) 건너뛰기를 멈추고 다시 데운다.
+        #[inline(always)]
+        fn taps_fit_rewarm(&self, fs: f32) -> bool {
+            let limit_ms =
+                (EARLY_REFLECTION_BUFFER_SIZE - 1 - early_ref_rewarm_len(fs)) as f32 * 1000.0 / fs;
+            self.taps.iter().enumerate().all(|(ti, tap)| {
+                let mut far = tap.current_delay_ms.max(tap.target_delay_ms);
+                if self.tap_xfade[ti] < 1.0 {
+                    far = far.max(self.tap_prev_delay_ms[ti]);
+                }
+                far < limit_ms
+            })
+        }
+
+        /// 반사 믹스가 0에서 올라가기 시작하는 샘플에 부른다. 건너뛰는 동안 멈춰 있던 탭 고역 셸프를 반사 버퍼의 최근
+        /// [early_ref_rewarm_len] 샘플로 다시 돌려, 늘 처리했을 때의 상태에 맞춘다. 그 샘플들에 탭이 읽었을 자리를
+        /// 그대로 읽는다 — 크로스페이드 중이면 그 진행(지금 값에서 한 샘플씩 거꾸로)을, 시작 전이면 옛 자리를.
+        /// 건너뛸 때 [Self::taps_fit_rewarm]을 보므로 읽을 자리는 덮어써지지 않았다(아래 `min`은 방어).
+        /// 30ms 크로스페이드가 다시 데우는 구간 안에서 끝났으면 끝난 뒤의 자리만 읽는다(차이 1e-7 정도, 받아들임).
+        /// 지금 샘플은 이미 버퍼에 썼고 아직 읽지 않았다. 할당 없음(Law 1).
+        #[cold]
+        fn rewarm_tap_shelves(&mut self, fs: f32) {
+            let step = 1000.0 / (30.0 * fs);
+            let write_idx = self.early_ref_write_idx;
+            let max_samples = (EARLY_REFLECTION_BUFFER_SIZE - 1) as f32;
+            let rewarm_len = early_ref_rewarm_len(fs);
+            for ti in 0..crate::audio::acoustic::MAX_EARLY_REFLECTION_TAPS {
+                let cur = self.taps[ti].current_delay_ms;
+                let prev = self.tap_prev_delay_ms[ti];
+                let xfade = self.tap_xfade[ti];
+                let farthest = if xfade < 1.0 { cur.max(prev) } else { cur };
+                let farthest = (farthest / 1000.0 * fs).clamp(0.0, max_samples) as usize;
+                let len = rewarm_len.min(EARLY_REFLECTION_BUFFER_SIZE - 1 - farthest);
+                for k in (1..=len).rev() {
+                    let w = (write_idx + EARLY_REFLECTION_BUFFER_SIZE - k) % EARLY_REFLECTION_BUFFER_SIZE;
+                    let reflected = if xfade < 1.0 {
+                        let t = xfade - k as f32 * step;
+                        if t < 0.0 {
+                            early_ref_read(&self.early_ref_buffer, w, prev, fs)
+                        } else {
+                            early_ref_read(&self.early_ref_buffer, w, prev, fs)
+                                * ((1.0 - t) * std::f32::consts::FRAC_PI_2).sin()
+                                + early_ref_read(&self.early_ref_buffer, w, cur, fs)
+                                    * (t * std::f32::consts::FRAC_PI_2).sin()
+                        }
+                    } else {
+                        early_ref_read(&self.early_ref_buffer, w, cur, fs)
+                    };
+                    self.tap_hf_shelf[ti].process(reflected);
+                }
+            }
+        }
+
         #[inline(always)]
         pub fn process(&mut self, input: f32, fs: f32) -> f32 {
             // EQ 계수는 64샘플마다 조금씩 옮긴다(위 smooth_eq_step 주석 참고).
@@ -539,6 +741,7 @@ pub mod dsp_utils {
 
             // Write to delay buffer
             self.delay_buffer[self.delay_write_idx] = input;
+            self.delay_zero_run = if input == 0.0 { self.delay_zero_run.saturating_add(1) } else { 0 };
 
             // 주어진 지연(ms)에서 hermite 보간으로 한 샘플 읽는다.
             let read_at = |buf: &[f32], write_idx: usize, delay_ms: f32| -> f32 {
@@ -581,7 +784,12 @@ pub mod dsp_utils {
             
             // Smooth gain (Zipper noise prevention)
             if (self.current_gain_linear - self.target_gain_linear).abs() > 0.0001 {
-                self.current_gain_linear += (self.target_gain_linear - self.current_gain_linear) * 0.002; // Simple one-pole smoothing
+                let next = self.current_gain_linear
+                    + (self.target_gain_linear - self.current_gain_linear) * 0.002; // Simple one-pole smoothing
+                // 한 걸음이 f32 반 칸보다 작아 값이 그대로면 목표에 붙인다(아래 0.0001 붙이기와 같은 크기). 예전에는 +12dB
+                // 위(선형 4 이상)에서 목표 바로 앞(1.0 → 5.0이면 4.999881)에 멈춰, 무음 채널 DSP 건너뛰기가 스무딩이 끝났다고
+                // 보지 못했다(2026-11-30 코드 리뷰 지적).
+                self.current_gain_linear = if next == self.current_gain_linear { self.target_gain_linear } else { next };
             } else {
                 self.current_gain_linear = self.target_gain_linear;
             }
@@ -607,10 +815,24 @@ pub mod dsp_utils {
             // Apply Early Reflections (Image-Source 1차 반사, 채널 고정 6탭)
             // Law 1: 사전 할당된 early_ref_buffer/taps만 사용, 힙 할당 없음.
             self.early_ref_buffer[self.early_ref_write_idx] = out;
+            self.early_ref_zero_run = if out == 0.0 { self.early_ref_zero_run.saturating_add(1) } else { 0 };
             let mut er_sum = 0.0;
             // 30ms 교차 페이드. 페이드 도중 들어온 새 목표는 기다렸다가, 끝나는
             // 즉시 가장 최근 목표로 다음 페이드를 시작한다(중간값은 건너뛴다).
             let tap_xfade_step = 1000.0 / (30.0 * fs);
+            let er_target = if self.mute_room_effects { 0.0 } else { self.target_early_ref_mix };
+            // 반사 믹스가 지금도 목표도 정확히 0이면 탭 출력은 0이 곱해져 버려진다(무음 채널 DSP의 약 2/3, 소리 나는
+            // 채널도 같다). 그때는 탭 지연·게인·크로스페이드 진행만 평소처럼 옮기고 버퍼 읽기·고역 셸프는 건너뛴다.
+            // 반사 버퍼 쓰기는 계속한다(믹스를 올렸을 때 지난 소리가 있어야 한다). 반사 버퍼 끝에 가까운 탭이 있으면 하지
+            // 않는다(taps_fit_rewarm).
+            let skip_taps = self.early_ref_skip
+                && self.current_early_ref_mix == 0.0
+                && er_target == 0.0
+                && self.taps_fit_rewarm(fs);
+            if !skip_taps && self.early_ref_was_skipping {
+                self.rewarm_tap_shelves(fs);
+            }
+            self.early_ref_was_skipping = skip_taps;
             for (ti, tap) in self.taps.iter_mut().enumerate() {
                 if self.tap_xfade[ti] >= 1.0
                     && (tap.target_delay_ms - tap.current_delay_ms).abs() > 0.001
@@ -624,30 +846,32 @@ pub mod dsp_utils {
                 } else {
                     tap.current_gain = tap.target_gain;
                 }
+                if skip_taps {
+                    if self.tap_xfade[ti] < 1.0 {
+                        self.tap_xfade[ti] = (self.tap_xfade[ti] + tap_xfade_step).min(1.0);
+                    }
+                    continue;
+                }
 
                 // 고정 위치에서만 읽는다(읽기 위치가 움직이지 않으므로 피치 불변).
                 let write_idx = self.early_ref_write_idx;
-                let read_at = |buf: &[f32], delay_ms: f32| -> f32 {
-                    let delay_samples = (delay_ms / 1000.0 * fs)
-                        .clamp(0.0, (EARLY_REFLECTION_BUFFER_SIZE - 1) as f32) as usize;
-                    buf[(write_idx + EARLY_REFLECTION_BUFFER_SIZE - delay_samples)
-                        % EARLY_REFLECTION_BUFFER_SIZE]
-                };
                 let reflected = if self.tap_xfade[ti] < 1.0 {
                     let t = self.tap_xfade[ti];
-                    let old_tap = read_at(&self.early_ref_buffer, self.tap_prev_delay_ms[ti]);
-                    let new_tap = read_at(&self.early_ref_buffer, tap.current_delay_ms);
+                    let old_tap = early_ref_read(&self.early_ref_buffer, write_idx, self.tap_prev_delay_ms[ti], fs);
+                    let new_tap = early_ref_read(&self.early_ref_buffer, write_idx, tap.current_delay_ms, fs);
                     self.tap_xfade[ti] = (t + tap_xfade_step).min(1.0);
                     old_tap * ((1.0 - t) * std::f32::consts::FRAC_PI_2).sin()
                         + new_tap * (t * std::f32::consts::FRAC_PI_2).sin()
                 } else {
-                    read_at(&self.early_ref_buffer, tap.current_delay_ms)
+                    early_ref_read(&self.early_ref_buffer, write_idx, tap.current_delay_ms, fs)
                 };
                 er_sum += self.tap_hf_shelf[ti].process(reflected) * tap.current_gain;
             }
+            if skip_taps {
+                self.early_ref_skipped += 1;
+            }
             self.early_ref_write_idx = (self.early_ref_write_idx + 1) % EARLY_REFLECTION_BUFFER_SIZE;
 
-            let er_target = if self.mute_room_effects { 0.0 } else { self.target_early_ref_mix };
             if (self.current_early_ref_mix - er_target).abs() > 0.0001 {
                 self.current_early_ref_mix += (er_target - self.current_early_ref_mix) * 0.005;
             } else {

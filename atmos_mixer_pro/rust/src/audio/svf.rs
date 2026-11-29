@@ -121,6 +121,12 @@ impl SvfFilter {
             self.ic2eq = 0.0;
         }
     }
+
+    /// 내부 상태가 모두 0인가. 그러면 0을 넣어도 출력이 0이고 상태도 그대로다(무음 채널 DSP 건너뛰기 판단용).
+    #[inline(always)]
+    pub fn is_zero(&self) -> bool {
+        self.ic1eq == 0.0 && self.ic2eq == 0.0
+    }
 }
 
 // 주의: 이 타입은 프로덕션 베이스 매니지먼트 경로에서 사용되지 않는다.
@@ -190,5 +196,11 @@ impl OnePole {
             self.s = 0.0;
         }
         if self.high_pass { x - lp } else { lp }
+    }
+
+    /// 내부 상태가 0인가(무음 채널 DSP 건너뛰기 판단용).
+    #[inline(always)]
+    pub fn is_zero(&self) -> bool {
+        self.s == 0.0
     }
 }
