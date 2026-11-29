@@ -237,9 +237,19 @@ String? mediaStartFolder(
     var dir = common.sublist(0, length).join(sep);
     if (dir.isEmpty) continue;
     if (dir.endsWith(':')) dir += sep; // 드라이브 루트 "D:" → "D:\"
-    if (isDirectory(dir)) return dir;
+    if (_isDirectoryOrFalse(isDirectory, dir)) return dir;
   }
   return null;
+}
+
+/// 폴더가 있는지 묻다가 예외가 나면 없는 폴더로 본다. Windows에서 응답 없는 네트워크 경로(\\서버\공유)는
+/// existsSync가 false 대신 FileSystemException(errno 53)을 던져, 시작 때 다시 연결 창을 열기 전에 끝났다(2026-11-29).
+bool _isDirectoryOrFalse(bool Function(String dir) isDirectory, String dir) {
+  try {
+    return isDirectory(dir);
+  } on FileSystemException {
+    return false;
+  }
 }
 
 /// 다시 연결한 도면 경로를 저장소에 쓴다. 설계 데이터를 복원(restoreExhibitionDataFromFile)한 **다음**,
