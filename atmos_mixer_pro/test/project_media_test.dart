@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:atmos_mixer_pro/core/state/config_copy.dart';
 import 'package:atmos_mixer_pro/core/state/project_media.dart';
 import 'package:atmos_mixer_pro/src/rust/api/project.dart';
@@ -247,6 +249,20 @@ void main() {
       );
       expect(mediaStartFolder(['/Users/me/audio/a.wav'], isDirectory: dirs({}), separator: r'\'), isNull);
       expect(mediaStartFolder([], isDirectory: dirs({'/'}), separator: '/'), isNull);
+    });
+
+    // 2026-11-29 Windows: 못 찾은 파일이 응답 없는 네트워크 경로(\\서버\공유)면 existsSync가 false 대신 예외(errno 53)를
+    // 던져, 시작 때 다시 연결 창을 열기 전에 화면 오류로 끝났다. 그 폴더는 없다고 보고 위로 가야 창이 뜬다.
+    test('폴더 확인이 예외를 내면(응답 없는 네트워크 경로) 없는 폴더로 보고 위로 간다', () {
+      bool networkThrows(String dir) {
+        if (dir.startsWith(r'\\') || dir == r'D:\show\audio') {
+          throw FileSystemException('Exists failed', dir, const OSError('네트워크 경로를 찾지 못했습니다', 53));
+        }
+        return dir == r'D:\show';
+      }
+
+      expect(mediaStartFolder([r'\\192.0.2.1\share\a.wav'], isDirectory: networkThrows, separator: r'\'), isNull);
+      expect(mediaStartFolder([r'D:\show\audio\a.wav'], isDirectory: networkThrows, separator: r'\'), r'D:\show');
     });
   });
 
