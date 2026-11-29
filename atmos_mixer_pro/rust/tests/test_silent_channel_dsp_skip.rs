@@ -247,6 +247,21 @@ fn 감쇠를_0으로_바꾼_리버브도_비게_된다() {
 }
 
 #[test]
+fn 비정규수를_0으로_다루지_않아도_리버브가_비게_된다() {
+    // macOS(aarch64)는 DenormalGuard가 아무것도 하지 않는다. 그때도 리버브 지연선 값이 비정규수 범위에 머물지 않고 0이
+    // 되어야 리버브를 켠 무음 채널을 건너뛸 수 있다(2026-11-30 #173 macOS CI 실패). 여기서는 가드를 만들지 않는다.
+    let mut r = rust_lib_atmos_mixer_pro::audio::reverb::VirtualRoomReverb::new(FS as f32);
+    r.set_full_params(true, 500.0, 1.5, 20.0, 50.0, 80.0, 0.3);
+    for n in 0..FS as usize {
+        r.process_mono(0.3 * (n as f32 * 0.07).sin());
+    }
+    for _ in 0..FS as usize * 40 {
+        r.process_mono(0.0);
+    }
+    assert!(r.is_idle(), "비정규수 처리 없이 40초 무음 뒤에도 리버브가 비었다고 보지 않는다");
+}
+
+#[test]
 fn 크로스오버는_상태가_남았거나_주파수를_옮기는_중이면_비지_않았다() {
     use rust_lib_atmos_mixer_pro::audio::crossover::LinkwitzRiley24;
     let _denormals = DenormalGuard::new();

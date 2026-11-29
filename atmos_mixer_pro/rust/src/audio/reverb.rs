@@ -255,6 +255,9 @@ impl VirtualRoomReverb {
         let delay_out = self.allpass_delays[idx].process(0.0);
         
         let v = input - g * delay_out;
+        // 지연선에 쓰는 아주 작은 값은 0으로 붙인다(svf·DC 차단과 같은 1e-15). 비정규수를 0으로 다루지 않는 macOS(aarch64)
+        // 에서는 꼬리가 비정규수 범위에 머물러 0이 되지 않았다 — 무음 채널 건너뛰기가 리버브를 비었다고 보지 못했다(2026-11-30).
+        let v = if v.abs() < 1e-15 { 0.0 } else { v };
         let out = g * v + delay_out;
         
         // Write back v to the delay line (overwrite what was just written by process(0.0))
@@ -319,6 +322,9 @@ impl VirtualRoomReverb {
                 feedback += self.feedback_matrix[i][j] * d_out[j];
             }
             next_inputs[i] = input + feedback * self.decay;
+            if next_inputs[i].abs() < 1e-15 {
+                next_inputs[i] = 0.0;
+            }
             let idx = (self.delays[i].write_idx + self.delays[i].buffer.len() - 1) % self.delays[i].buffer.len();
             self.delays[i].buffer[idx] = next_inputs[i];
         }
@@ -370,6 +376,10 @@ impl VirtualRoomReverb {
                 feedback += self.feedback_matrix[i][j] * d_out[j];
             }
             next_inputs[i] = diffused_input + feedback * self.decay;
+            // 아주 작은 값은 0으로(위 process_allpass와 같은 까닭).
+            if next_inputs[i].abs() < 1e-15 {
+                next_inputs[i] = 0.0;
+            }
             let idx = (self.delays[i].write_idx + self.delays[i].buffer.len() - 1) % self.delays[i].buffer.len();
             self.delays[i].buffer[idx] = next_inputs[i];
             if next_inputs[i] != 0.0 {
