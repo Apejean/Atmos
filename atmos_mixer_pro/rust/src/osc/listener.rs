@@ -261,7 +261,7 @@ fn handle_packet(packet: OscPacket, debouncer: &OscDebouncer) {
                                 coords[i] = *f;
                             }
                         }
-                        let _ = crate::core::state::GLOBAL_STATE.command_sender.send(
+                        let _ = crate::core::state::GLOBAL_STATE.send_command(
                             crate::common::commands::AudioCommand::UpdateTrajectoryPosition {
                                 position: crate::common::config::Point3D {
                                     x: coords[0],

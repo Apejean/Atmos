@@ -1,5 +1,6 @@
 pub mod app_data_migration;
 pub mod app_signals;
+pub mod command_queue;
 pub mod config_notice;
 pub mod device_search;
 pub mod ducking;

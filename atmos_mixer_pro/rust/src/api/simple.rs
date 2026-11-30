@@ -22,22 +22,20 @@ pub fn api_update_single_band_eq(
     q_factor: f32,
     filter_type_idx: u8,
 ) {
-    let _ = GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::UpdateSingleBandEq {
-            channel: channel_index,
-            band: band_index,
-            freq: frequency,
-            gain_db,
-            q_factor,
-            filter_type_idx,
-        });
+    let _ = GLOBAL_STATE.send_command(AudioCommand::UpdateSingleBandEq {
+        channel: channel_index,
+        band: band_index,
+        freq: frequency,
+        gain_db,
+        q_factor,
+        filter_type_idx,
+    });
 }
 
 pub fn api_update_sound_source_position(sound_id: String, x: f32, y: f32, z: f32) {
-    let _ = GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::UpdateSoundSourcePosition { sound_id, x, y, z });
+    // 문자열은 여기(오디오 밖)에서 bool로 바꿔 보낸다. 콜백이 문자열을 풀지 않게(명령 채널 고정 크기 설계 5.4).
+    let create_trajectory = sound_id == "global_trajectory" || sound_id == "trajectory";
+    let _ = GLOBAL_STATE.send_command(AudioCommand::UpdateSoundSourcePosition { create_trajectory, x, y, z });
 }
 
 /// Output Config(`mono_configs`/`stereo_configs`/`multi_configs`)로부터 믹서 출력 게이트
@@ -173,9 +171,7 @@ pub fn api_get_config(path: String) -> AppConfig {
             ));
         }
     }
-    let _ = GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::ApplyAllChannelTunings { tunings });
+    let _ = GLOBAL_STATE.send_command(AudioCommand::ApplyAllChannelTunings { tunings });
 
     config
 }
@@ -412,7 +408,7 @@ pub(crate) fn resync_routing(old: Option<&AppConfig>, new: &AppConfig) {
                     output_stereo: track.output_stereo,
                 }
             };
-            let _ = GLOBAL_STATE.command_sender.send(cmd);
+            let _ = GLOBAL_STATE.send_command(cmd);
         }
     }
 }
@@ -454,6 +450,29 @@ fn reject_if_engine_down() -> Result<(), AtmosError> {
             crate::core::engine_keeper::state().name()
         ),
     })
+}
+
+/// 재생 명령을 큐에 넣는다. 큐가 가득 차 거절되면 그 앞에서 넣은 재생 목록 id를 되돌린다(명령 채널 고정 크기 설계
+/// 5.2 — 대기 중 재생 거절과 같은 정리). 거절된 인스턴스는 여기(보내는 쪽 스레드)에서 버려진다.
+/// 그룹 재생이면 넣은 재생을 그룹에 적는다(그룹 시작이 거절될 때 재생 목록에서 빼려고, core::group_start).
+fn send_play(
+    instance_id: u64,
+    track_id: &str,
+    cmd: AudioCommand,
+    group: Option<&mut crate::core::group_start::GroupStart>,
+) -> Result<(), AtmosError> {
+    match GLOBAL_STATE.send_command(cmd) {
+        Ok(()) => {
+            if let Some(g) = group {
+                g.sent.push((instance_id, track_id.to_string()));
+            }
+            Ok(())
+        }
+        Err(rejected) => {
+            GLOBAL_STATE.remove_playing_track(instance_id);
+            Err(AtmosError::from(rejected))
+        }
+    }
 }
 
 /// [`play_track_from`]과 같고, `group`이 있으면 인스턴스를 그 그룹의 대기로 보내고 디스크 트랙의 첫 묶음 표시를
@@ -498,12 +517,12 @@ pub(crate) fn play_track_from_in(
                 };
                 let instance_id = crate::core::state::next_instance_id();
 
-                let _ = GLOBAL_STATE
-                    .command_sender
-                    .send(AudioCommand::SetMasterVolume {
-                        room_id: hash_id(&room_id),
-                        volume: room.volume,
-                    });
+                // 재생과 같은 사건 등급으로 보낸다. 상태 등급이면 큐가 예약 칸까지 찼을 때 이것만 버려지고 재생은 들어가
+                // 그 방의 옛 음량이 남는다(명령 채널 고정 크기 설계 5.2).
+                let _ = GLOBAL_STATE.send_event(AudioCommand::SetMasterVolume {
+                    room_id: hash_id(&room_id),
+                    volume: room.volume,
+                });
                 // 루프·스트리밍 켬, 그리고 메모리에 올리기에 너무 큰 단발(약 100MB 넘음)은 디스크에서 읽는다(사용자 결정
                 // 2026-11-24 D3 — 예전에는 미리 읽기가 실패해 그 단발이 나지 않았다). 단발만 머리말을 읽는다.
                 let engine_sr = GLOBAL_STATE
@@ -564,27 +583,28 @@ pub(crate) fn play_track_from_in(
                                 Some(streamer.source_sample_rate),
                             );
                             GLOBAL_STATE.add_playing_track(instance_id, track_id.clone());
-                            GLOBAL_STATE
-                                .command_sender
-                                .send(with_start(with_routes(build_play_track_command(
-                                    instance_id,
-                                    hash_id(&room_id),
-                                    hash_id(&track_id),
-                                    track_id.clone(),
-                                    None,
-                                    Some(streamer),
-                                    sample_rate,
-                                    channels,
-                                    track.is_loop,
-                                    track.volume,
-                                    room.volume,
-                                    track.output_channel as usize,
-                                    track.output_stereo,
-                                    None,
-                                ), config.output_routing_mode, room, track), start_seconds, group_id))
-                                .map_err(|e| AtmosError {
-                                    message: e.to_string(),
-                                })?;
+                            if let Err(e) = send_play(instance_id, &track_id, with_start(with_routes(build_play_track_command(
+                                instance_id,
+                                hash_id(&room_id),
+                                hash_id(&track_id),
+                                track_id.clone(),
+                                None,
+                                Some(streamer),
+                                sample_rate,
+                                channels,
+                                track.is_loop,
+                                track.volume,
+                                room.volume,
+                                track.output_channel as usize,
+                                track.output_stereo,
+                                None,
+                            ), config.output_routing_mode, room, track), start_seconds, group_id), group.as_deref_mut()) {
+                                // 거절이면 위에서 넣은 그룹 준비 표시도 뺀다(그룹이 이 트랙의 첫 묶음을 기다리지 않게).
+                                if let Some(g) = group.as_mut() {
+                                    g.ready.pop();
+                                }
+                                return Err(e);
+                            }
                             return Ok(());
                         }
                         Err(e) => {
@@ -620,27 +640,22 @@ pub(crate) fn play_track_from_in(
                         GLOBAL_STATE.note_track_source_rate(&track_id, &track.file_path, None);
                         reject_if_engine_down()?; // 파일을 읽는 동안 대기로 바뀌었으면 보내지 않는다
                         GLOBAL_STATE.add_playing_track(instance_id, track_id.clone());
-                        GLOBAL_STATE
-                            .command_sender
-                            .send(with_start(with_routes(build_play_track_command(
-                                instance_id,
-                                hash_id(&room_id),
-                                hash_id(&track_id),
-                                track_id.clone(),
-                                Some(data.clone()),
-                                None,
-                                data.sample_rate,
-                                data.channels,
-                                false,
-                                track.volume,
-                                room.volume,
-                                track.output_channel as usize,
-                                track.output_stereo,
-                                None,
-                            ), config.output_routing_mode, room, track), start_seconds, group_id))
-                            .map_err(|e| AtmosError {
-                                message: e.to_string(),
-                            })?;
+                        send_play(instance_id, &track_id, with_start(with_routes(build_play_track_command(
+                            instance_id,
+                            hash_id(&room_id),
+                            hash_id(&track_id),
+                            track_id.clone(),
+                            Some(data.clone()),
+                            None,
+                            data.sample_rate,
+                            data.channels,
+                            false,
+                            track.volume,
+                            room.volume,
+                            track.output_channel as usize,
+                            track.output_stereo,
+                            None,
+                        ), config.output_routing_mode, room, track), start_seconds, group_id), group.as_deref_mut())?;
                         return Ok(());
                     }
 
@@ -663,27 +678,22 @@ pub(crate) fn play_track_from_in(
                         GLOBAL_STATE.note_track_source_rate(&track_id, &track.file_path, None);
                         reject_if_engine_down()?; // 파일을 읽는 동안 대기로 바뀌었으면 보내지 않는다
                         GLOBAL_STATE.add_playing_track(instance_id, track_id.clone());
-                        GLOBAL_STATE
-                            .command_sender
-                            .send(with_start(with_routes(build_play_track_command(
-                                instance_id,
-                                hash_id(&room_id),
-                                hash_id(&track_id),
-                                track_id.clone(),
-                                Some(data.clone()),
-                                None,
-                                data.sample_rate,
-                                data.channels,
-                                false,
-                                track.volume,
-                                room.volume,
-                                track.output_channel as usize,
-                                track.output_stereo,
-                                None,
-                            ), config.output_routing_mode, room, track), start_seconds, group_id))
-                            .map_err(|e| AtmosError {
-                                message: e.to_string(),
-                            })?;
+                        send_play(instance_id, &track_id, with_start(with_routes(build_play_track_command(
+                            instance_id,
+                            hash_id(&room_id),
+                            hash_id(&track_id),
+                            track_id.clone(),
+                            Some(data.clone()),
+                            None,
+                            data.sample_rate,
+                            data.channels,
+                            false,
+                            track.volume,
+                            room.volume,
+                            track.output_channel as usize,
+                            track.output_stereo,
+                            None,
+                        ), config.output_routing_mode, room, track), start_seconds, group_id), group.as_deref_mut())?;
                         return Ok(());
                     } else {
                         // Cache miss -> Load into RAM dynamically (obeys 100% RAM rule for SFX)
@@ -715,27 +725,22 @@ pub(crate) fn play_track_from_in(
                                 GLOBAL_STATE.note_track_source_rate(&track_id, &track.file_path, Some(source_rate));
                                 reject_if_engine_down()?; // 파일을 읽는 동안 대기로 바뀌었으면 보내지 않는다
                                 GLOBAL_STATE.add_playing_track(instance_id, track_id.clone());
-                                GLOBAL_STATE
-                                    .command_sender
-                                    .send(with_start(with_routes(build_play_track_command(
-                                        instance_id,
-                                        hash_id(&room_id),
-                                        hash_id(&track_id),
-                                        track_id.clone(),
-                                        Some(arc_data.clone()),
-                                        None,
-                                        arc_data.sample_rate,
-                                        arc_data.channels,
-                                        false,
-                                        track.volume,
-                                        room.volume,
-                                        track.output_channel as usize,
-                                        track.output_stereo,
-                                        None,
-                                    ), config.output_routing_mode, room, track), start_seconds, group_id))
-                                    .map_err(|e| AtmosError {
-                                        message: e.to_string(),
-                                    })?;
+                                send_play(instance_id, &track_id, with_start(with_routes(build_play_track_command(
+                                    instance_id,
+                                    hash_id(&room_id),
+                                    hash_id(&track_id),
+                                    track_id.clone(),
+                                    Some(arc_data.clone()),
+                                    None,
+                                    arc_data.sample_rate,
+                                    arc_data.channels,
+                                    false,
+                                    track.volume,
+                                    room.volume,
+                                    track.output_channel as usize,
+                                    track.output_stereo,
+                                    None,
+                                ), config.output_routing_mode, room, track), start_seconds, group_id), group)?;
                                 return Ok(());
                             }
                             Err(e) => {
@@ -764,15 +769,10 @@ pub fn api_stop_track(room_id: String, track_id: String) -> Result<(), AtmosErro
         eprintln!("[CMD] 정지 요청 room={room_id} track={track_id}");
     }
     GLOBAL_STATE.remove_playing_tracks_by_track_id(&track_id);
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::StopTrack {
-            room_id: hash_id(&room_id),
-            track_id: hash_id(&track_id),
-        })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::StopTrack {
+        room_id: hash_id(&room_id),
+        track_id: hash_id(&track_id),
+    })?;
     Ok(())
 }
 
@@ -808,12 +808,7 @@ pub(crate) fn stop_all() -> Result<u64, AtmosError> {
     }
     GLOBAL_STATE.set_theme_started(false);
     GLOBAL_STATE.broadcast_state();
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::StopAll)
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::StopAll)?;
     Ok(epoch)
 }
 
@@ -845,14 +840,9 @@ pub fn api_clear_room(room_id: String) -> Result<(), AtmosError> {
         .broadcast_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::ClearRoom {
-            room_id: hash_id(&room_id),
-        })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::ClearRoom {
+        room_id: hash_id(&room_id),
+    })?;
     Ok(())
 }
 
@@ -914,7 +904,7 @@ pub(crate) fn clear_room_and_advance(room_id: &str, config: &AppConfig) -> Clear
     let stop_epoch = crate::core::restart_resume::cancel_room(room_id);
     GLOBAL_STATE.mark_room_cleared(room_id);
     GLOBAL_STATE.remove_playing_tracks_of_room(room_id);
-    let _ = GLOBAL_STATE.command_sender.send(AudioCommand::ClearRoom {
+    let _ = GLOBAL_STATE.send_command(AudioCommand::ClearRoom {
         room_id: hash_id(room_id),
     });
 
@@ -960,25 +950,15 @@ pub fn api_set_master_mute(muted: bool) -> Result<(), AtmosError> {
     GLOBAL_STATE
         .master_mute
         .store(muted, std::sync::atomic::Ordering::Relaxed);
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetMasterMute { muted })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetMasterMute { muted })?;
     Ok(())
 }
 
 pub fn api_set_master_volume(room_id: String, volume: f32) -> Result<(), AtmosError> {
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetMasterVolume {
-            room_id: hash_id(&room_id),
-            volume,
-        })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetMasterVolume {
+        room_id: hash_id(&room_id),
+        volume,
+    })?;
     Ok(())
 }
 
@@ -988,16 +968,11 @@ pub fn api_set_track_volume(
     track_id: String,
     volume: f32,
 ) -> Result<(), AtmosError> {
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetTrackVolume {
-            room_id: hash_id(&room_id),
-            track_id: hash_id(&track_id),
-            volume,
-        })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetTrackVolume {
+        room_id: hash_id(&room_id),
+        track_id: hash_id(&track_id),
+        volume,
+    })?;
     Ok(())
 }
 
@@ -1014,17 +989,12 @@ pub fn api_set_track_output(
         ));
         return Ok(());
     }
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetTrackOutput {
-            room_id: hash_id(&room_id),
-            track_id: hash_id(&track_id),
-            output_channel,
-            output_stereo,
-        })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetTrackOutput {
+        room_id: hash_id(&room_id),
+        track_id: hash_id(&track_id),
+        output_channel,
+        output_stereo,
+    })?;
     Ok(())
 }
 
@@ -1061,20 +1031,13 @@ pub fn api_set_track_routes(
         return Err(AtmosError { message: "연결 표가 비어 있습니다(연결이 하나는 있어야 합니다)".to_string() });
     }
     let entries = crate::audio::route::resolve_routes(&routes, None).entries;
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetTrackRoutes { room_id: hash_id(&room_id), track_id: hash_id(&track_id), entries })
+    GLOBAL_STATE.send_command(AudioCommand::SetTrackRoutes { room_id: hash_id(&room_id), track_id: hash_id(&track_id), entries })
         .map_err(|e| AtmosError { message: e.to_string() })?;
     Ok(())
 }
 
 pub fn api_set_channel_delay(channel: usize, delay_ms: f32) -> Result<(), AtmosError> {
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetChannelDelay { channel, delay_ms })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetChannelDelay { channel, delay_ms })?;
     Ok(())
 }
 
@@ -1082,12 +1045,7 @@ pub fn api_set_channel_eq(
     channel: usize,
     bands: Vec<crate::common::config::EqBand>,
 ) -> Result<(), AtmosError> {
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::SetChannelEq { channel, bands })
-        .map_err(|e| AtmosError {
-            message: e.to_string(),
-        })?;
+    GLOBAL_STATE.send_command(AudioCommand::SetChannelEq { channel, bands })?;
     Ok(())
 }
 
@@ -2637,11 +2595,9 @@ pub fn api_apply_all_channel_tunings(tunings: Vec<ChannelTuningParams>) -> Resul
             )
         })
         .collect();
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::ApplyAllChannelTunings {
-            tunings: cmd_tunings,
-        })
+    GLOBAL_STATE.send_command(AudioCommand::ApplyAllChannelTunings {
+        tunings: cmd_tunings,
+    })
         .map_err(|e| AtmosError {
             message: format!("Failed to apply all channel tunings: {}", e),
         })?;
@@ -2687,15 +2643,13 @@ pub fn api_apply_channel_tuning(
         "🔥 [디버깅] api_apply_channel_tuning 호출됨. 채널: {}, 딜레이: {}ms, 위상반전: {}, 게인: {}dB",
         channel, delay_ms, phase_invert, gain_db
     );
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::ApplyChannelTuning {
-            channel: channel as usize,
-            delay_ms,
-            eq_bands: eq_bands.clone(),
-            phase_invert,
-            gain_db,
-        })
+    GLOBAL_STATE.send_command(AudioCommand::ApplyChannelTuning {
+        channel: channel as usize,
+        delay_ms,
+        eq_bands: eq_bands.clone(),
+        phase_invert,
+        gain_db,
+    })
         .map_err(|e| AtmosError {
             message: format!("Failed to apply channel tuning: {}", e),
         })?;
@@ -2733,12 +2687,10 @@ pub fn api_apply_global_tuning(
     master_headroom_db: f32,
     peak_limiter_enabled: bool,
 ) -> Result<(), AtmosError> {
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::ApplyGlobalTuning {
-            master_headroom_db,
-            peak_limiter_enabled,
-        })
+    GLOBAL_STATE.send_command(AudioCommand::ApplyGlobalTuning {
+        master_headroom_db,
+        peak_limiter_enabled,
+    })
         .map_err(|e| AtmosError {
             message: format!("Failed to apply global tuning: {}", e),
         })?;
@@ -2903,20 +2855,18 @@ pub fn api_update_spatial_config_json(json_payload: String) -> Result<(), AtmosE
         early_reflection_taps.push(taps);
     }
 
-    GLOBAL_STATE
-        .command_sender
-        .send(AudioCommand::UpdateSpatialConfig {
-            listener_position,
-            channel_positions: payload.channel_positions,
-            channel_room_ids,
-            active_room_id,
-            room_zones: payload.room_zones,
-            trajectory: payload.trajectory,
-            early_reflection_taps,
-            channel_is_sub,
-            bass_route,
-            channel_sim_bands,
-        })
+    GLOBAL_STATE.send_command(AudioCommand::UpdateSpatialConfig {
+        listener_position,
+        channel_positions: payload.channel_positions,
+        channel_room_ids,
+        active_room_id,
+        room_zones: payload.room_zones,
+        trajectory: payload.trajectory,
+        early_reflection_taps,
+        channel_is_sub,
+        bass_route,
+        channel_sim_bands,
+    })
         .map_err(|e| AtmosError {
             message: format!("Failed to send UpdateSpatialConfig: {}", e),
         })?;
@@ -2952,9 +2902,7 @@ pub fn api_set_channel_early_ref_mix(channel: usize, mix: f32) {
     if crate::core::state::debug_flags::trace_cmd() {
         eprintln!("[CMD] SetChannelEarlyRefMix ch={} mix={}", channel, mix);
     }
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetChannelEarlyRefMix { channel, mix });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetChannelEarlyRefMix { channel, mix });
 }
 
 use crate::common::config::Point3D;
@@ -3165,16 +3113,12 @@ pub fn api_set_binaural_enabled(enabled: bool) {
     crate::core::state::GLOBAL_STATE
         .binaural_enabled
         .store(enabled, std::sync::atomic::Ordering::Relaxed);
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetBinauralEnabled { enabled });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetBinauralEnabled { enabled });
 }
 
 #[flutter_rust_bridge::frb(sync)]
 pub fn api_set_reverb_params(mix: f32, decay: f32) {
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetReverbParams { mix, decay });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetReverbParams { mix, decay });
 }
 
 #[flutter_rust_bridge::frb(sync)]
@@ -3183,9 +3127,7 @@ pub fn api_set_channel_reverb_send(channel: usize, send: f32) {
     if crate::core::state::debug_flags::trace_cmd() {
         eprintln!("[CMD] SetChannelReverbSend ch={} send={}", channel, send);
     }
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetChannelReverbSend { channel, send });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetChannelReverbSend { channel, send });
 }
 
 #[flutter_rust_bridge::frb(sync)]
@@ -3198,7 +3140,7 @@ pub fn api_set_spatial_reverb(
     density: f32,
     dry_wet: f32,
 ) {
-    let _ = crate::core::state::GLOBAL_STATE.command_sender.send(
+    let _ = crate::core::state::GLOBAL_STATE.send_command(
         crate::common::commands::AudioCommand::SetSpatialReverb {
             is_enabled,
             room_size,
@@ -3226,7 +3168,7 @@ pub fn api_set_channel_spatial_reverb(
     if crate::core::state::debug_flags::trace_cmd() {
         eprintln!("[CMD] SetChannelSpatialReverb ch={} (0이면 전체 채널에 적용)", channel);
     }
-    let _ = crate::core::state::GLOBAL_STATE.command_sender.send(
+    let _ = crate::core::state::GLOBAL_STATE.send_command(
         crate::common::commands::AudioCommand::SetChannelSpatialReverb {
             channel,
             is_enabled,
@@ -3246,16 +3188,12 @@ pub fn api_set_channel_spatial_reverb(
 /// 소프트웨어로 맞춰야 할 때 쓴다.
 #[flutter_rust_bridge::frb(sync)]
 pub fn api_set_lfe_boost_enabled(enabled: bool) {
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetLfeBoostEnabled { enabled });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetLfeBoostEnabled { enabled });
 }
 
 /// 베이스 매니지먼트 크로스오버 주파수(모든 방 공통). 서브우퍼 지정은 방별이라
 /// 스피커 속성으로 공간 설정 payload에 실려 온다(api_update_spatial_config_json).
 #[flutter_rust_bridge::frb(sync)]
 pub fn api_set_crossover_frequency(freq: f32) {
-    let _ = crate::core::state::GLOBAL_STATE
-        .command_sender
-        .send(crate::common::commands::AudioCommand::SetCrossoverFrequency { freq });
+    let _ = crate::core::state::GLOBAL_STATE.send_command(crate::common::commands::AudioCommand::SetCrossoverFrequency { freq });
 }

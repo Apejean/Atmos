@@ -10,6 +10,7 @@ use rust_lib_atmos_mixer_pro::audio::player::SoundInstance;
 use rust_lib_atmos_mixer_pro::common::commands::AudioCommand;
 use rust_lib_atmos_mixer_pro::common::config::EqBand;
 use rust_lib_atmos_mixer_pro::core::state::GLOBAL_STATE;
+use rust_lib_atmos_mixer_pro::core::command_queue::{CommandClass, CommandQueue, COMMAND_QUEUE_CAPACITY, EVENT_RESERVE};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -300,4 +301,35 @@ fn 무음_채널의_채널_dsp_건너뛰기는_힙을_건드리지_않는다() {
     assert_eq!(ops, 0, "무음 블록에서 채널 DSP를 건너뛰다가 힙을 건드렸다");
     assert!(data.iter().all(|&s| s == 0.0));
     assert_eq!(mixer.dsp_skipped, 4 * CH as u64, "무음 블록마다 모든 채널의 DSP를 건너뛰어야 한다");
+}
+
+/// 명령 큐는 명령이 많이 쌓여도 콜백이 꺼내는 동안 힙을 건드리지 않는다(명령 채널 고정 크기 설계 6절 1). 크기 제한 없는
+/// 큐는 명령 31개마다 블록을 해제했다 — 예전 시험은 명령을 하나씩 크기 4짜리 큐로 보내 이것을 잡지 못했다.
+#[test]
+fn 명령_큐는_명령이_많아도_콜백에서_힙을_건드리지_않는다() {
+    let mut mixer = mixer();
+    let queue = CommandQueue::new(COMMAND_QUEUE_CAPACITY, EVENT_RESERVE);
+    for _ in 0..100 {
+        let sent = queue.send(AudioCommand::SetLfeBoostEnabled { enabled: true }, CommandClass::State, true);
+        assert!(sent.is_ok());
+    }
+    let rx = queue.receiver();
+    let generation = ENGINE_GENERATION.load(Ordering::SeqCst);
+    let ops = heap_ops(|| {
+        AudioEngine::begin_callback(&mut mixer, &rx, generation);
+    });
+    assert_eq!(ops, 0, "명령 100개를 꺼내는 동안 콜백에서 힙을 잡거나 풀었다");
+    assert_eq!(queue.len(), 0);
+}
+
+/// 위치 명령이 콜백에서 문자열을 풀지 않는다(명령 채널 고정 크기 설계 5.4). 궤적이 없을 때(새로 만듦)와 있을 때 둘 다.
+#[test]
+fn 위치_명령은_콜백에서_문자열을_풀지_않는다() {
+    let mut mixer = mixer();
+    mixer.trajectory = None;
+    let cmd = AudioCommand::UpdateSoundSourcePosition { create_trajectory: true, x: 1.0, y: 2.0, z: 3.0 };
+    assert_eq!(ops_for_command(&mut mixer, cmd), 0, "궤적이 없을 때 위치 명령이 콜백에서 힙을 건드렸다");
+    let cmd = AudioCommand::UpdateSoundSourcePosition { create_trajectory: true, x: 4.0, y: 5.0, z: 6.0 };
+    assert_eq!(ops_for_command(&mut mixer, cmd), 0, "궤적이 있을 때 위치 명령이 콜백에서 힙을 건드렸다");
+    assert_eq!(mixer.trajectory.as_ref().map(|t| t.current_position.x), Some(4.0));
 }

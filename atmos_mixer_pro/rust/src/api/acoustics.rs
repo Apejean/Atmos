@@ -101,7 +101,7 @@ pub fn api_set_global_reverb(mix: f32, decay: f32) {
         }
     }
     
-    let _ = GLOBAL_STATE.command_sender.send(AudioCommand::SetReverbParams { mix, decay });
+    let _ = GLOBAL_STATE.send_command(AudioCommand::SetReverbParams { mix, decay });
 }
 
 /// 특정 룸 존의 차음 성능(Transmission Loss, dB)을 설정합니다.

@@ -86,11 +86,9 @@ fn 스냅샷을_떠서_멈춘_위치부터_재개하고_사용자_정지와_재�
     // 끝났는데 목록 정리만 늦은 sfx(위치 없음, 큐에도 없음)와, 아직 옛 믹서가 가져가지 않은 bgm2 재생 명령
     GLOBAL_STATE.add_playing_track(105, "sfx".into());
     GLOBAL_STATE.add_playing_track(106, "bgm2".into());
-    GLOBAL_STATE
-        .command_sender
-        .send(build_play_track_command(106, 1, 1, "bgm2".into(), Some(data), None, fs, 1, false, 1.0, 1.0, 1, false, None))
+    GLOBAL_STATE.send_command(build_play_track_command(106, 1, 1, "bgm2".into(), Some(data), None, fs, 1, false, 1.0, 1.0, 1, false, None))
         .unwrap();
-    GLOBAL_STATE.command_sender.send(AudioCommand::StopAll).unwrap(); // 옛 엔진용 미처리 명령
+    GLOBAL_STATE.send_command(AudioCommand::StopAll).unwrap(); // 옛 엔진용 미처리 명령
 
     // 1) 스냅샷: 같은 트랙 두 인스턴스는 각자 위치로, 설정에서 사라진 트랙은 빠진다(Focus 3·4).
     //    큐에 남은 재생은 0초부터, 끝난 인스턴스는 다시 틀지 않는다.
@@ -128,7 +126,7 @@ fn 스냅샷을_떠서_멈춘_위치부터_재개하고_사용자_정지와_재�
     // 4-1) 그사이 사용자가 엔진을 직접 멈추거나 다시 띄웠으면(세대가 다르면) 스냅샷은 아무것도 하지 않는다
     GLOBAL_STATE.add_playing_track(151, "bgm2".into());
     CURSOR_TABLE.publish(9, 151, 1.5);
-    GLOBAL_STATE.command_sender.send(AudioCommand::StopAll).unwrap();
+    GLOBAL_STATE.send_command(AudioCommand::StopAll).unwrap();
     restart_resume::take_snapshot(gen() + 1);
     assert!(restart_resume::pending_entries().is_empty(), "세대가 바뀌었는데 재개 대기가 생겼다");
     assert_eq!(GLOBAL_STATE.playing_track_ids.read().unwrap().len(), 1, "세대가 바뀌었는데 재생 목록을 지웠다");

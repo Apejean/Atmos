@@ -153,8 +153,10 @@ pub enum AudioCommand {
         q_factor: f32,
         filter_type_idx: u8,
     },
+    /// 문자열 대신 bool로 보낸다 — 콜백이 명령을 버릴 때 문자열이 풀렸다(명령 채널 고정 크기 설계 5.4). 참이면 궤적이
+    /// 없을 때 새로 만든다(예전 `sound_id`가 "global_trajectory"·"trajectory"일 때).
     UpdateSoundSourcePosition {
-        sound_id: String,
+        create_trajectory: bool,
         x: f32,
         y: f32,
         z: f32,
@@ -163,4 +165,24 @@ pub enum AudioCommand {
         master_headroom_db: f32,
         peak_limiter_enabled: bool,
     },
+}
+
+impl AudioCommand {
+    /// 명령 큐의 넣기 등급(설계 `2026-11-30-fixed-size-command-channel-design.md` 5.2). 재생 경로가 함께 보내는 방
+    /// 음량처럼 보내는 경로가 등급을 정하는 경우는 `GlobalEngineState::send_event`가 따로 맡는다.
+    pub fn class(&self) -> crate::core::command_queue::CommandClass {
+        use crate::core::command_queue::CommandClass;
+        match self {
+            AudioCommand::PlayTrack { .. }
+            | AudioCommand::StopTrack { .. }
+            | AudioCommand::StopAll
+            | AudioCommand::StartGroup { .. }
+            | AudioCommand::CancelGroup { .. }
+            | AudioCommand::ClearRoom { .. } => CommandClass::Event,
+            AudioCommand::UpdateTrajectoryPosition { .. } | AudioCommand::UpdateSoundSourcePosition { .. } => {
+                CommandClass::Position
+            }
+            _ => CommandClass::State,
+        }
+    }
 }
