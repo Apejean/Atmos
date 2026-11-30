@@ -7,6 +7,8 @@
 # -Platform macos(2026-11-28, Mac 세션 요청): macOS 앱 Legal에 넣을 판을 macos\legal\The_Awesome_EULA.pdf로 만든다. 같은
 # 원문에서 Windows에만 해당하는 것(제7조의 Steinberg ASIO® 문구와 Microsoft 구성요소 문단, 틀의 <!--windows--> 구역 =
 # 제3자 URL·ASIO 로고 쪽)을 뺀다. 원문이 바뀌어 뺄 문장을 찾지 못하면 멈춘다(빠뜨린 채 만들지 않는다).
+# macOS 판은 같은 글로 pkg 설치 동의 화면(build_release.yml의 distribution.xml <license>)에 쓸 The_Awesome_EULA.rtf도
+# 같은 폴더에 만든다(2026-11-30). EULA를 고치면 두 판(Windows PDF, macOS PDF·RTF)을 함께 다시 만들어 커밋한다.
 param(
   [string]$EulaDocx = '',
   [string]$LegalDir = (Join-Path $PSScriptRoot '..\..\windows\legal'),
@@ -132,3 +134,41 @@ Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $build -ErrorAction SilentlyContinue
 if (-not (Test-Path $out)) { Write-Output "FAIL PDF가 만들어지지 않았다(exit $($p.ExitCode))"; exit 1 }
 Write-Output ('OK {0} {1} bytes' -f $out, (Get-Item $out).Length)
+
+if ($Platform -eq 'macos') {
+  # pkg 설치 동의 화면용 RTF: 위에서 Windows 문장을 뺀 같은 $lines를 글자 그대로 옮긴다. ASCII 밖 글자(한국어, “”, ©, ’)는
+  # \uN?로 적어 파일이 ASCII만 담게 한다(Installer가 글자 인코딩을 짐작하지 않게). N은 Cocoa가 RTF를 쓸 때처럼 부호 없는
+  # 값이다(Windows RichEdit는 부호 있는 값과 같게 읽는 것을 2026-11-30 확인, macOS Installer 표시는 Mac 확인 대상).
+  function Rtf([string]$s) {
+    $o = New-Object Text.StringBuilder
+    foreach ($ch in $s.ToCharArray()) {
+      $c = [int]$ch
+      if ('\{}'.Contains([string]$ch)) { [void]$o.Append('\').Append($ch) }
+      elseif ($c -lt 128) { [void]$o.Append($ch) }
+      else { [void]$o.Append('\u').Append($c).Append('?') }
+    }
+    $o.ToString()
+  }
+  $rtf = New-Object Text.StringBuilder
+  [void]$rtf.Append('{\rtf1\ansi\ansicpg1252\uc1\deff0{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}}' + "`n" + '\f0\fs22' + "`n")
+  # 제목(Version 줄 앞) → 판·시행일·저작권 → 본문(조항 제목, ENGLISH/한국어 머리, (a) 항목, 문단). PDF와 같은 나눔이다.
+  $stage = 0
+  foreach ($l in $lines) {
+    if ($stage -eq 0 -and ($l.StartsWith('[tbl] ') -or $l -match '^Version\s')) { $stage = 1 }
+    if ($stage -eq 1 -and $l -match '^\d+\.\s') { $stage = 2 }
+    if ($l.StartsWith('[tbl] ')) { $l = $l.Substring(6) }
+    $t = Rtf $l
+    $par = if ($stage -eq 0) { "\pard\qc\sa60\fs28\b $t\b0\fs22\par" }
+    elseif ($stage -eq 1) { "\pard\qc\sa0\fs18 $t\fs22\par" }
+    elseif ($l -match '^\d+\.\s') { "\pard\sb360\keepn\b $t\b0\par" }
+    elseif ($l -match '^제\d+조\.') { "\pard\sa120\keepn\b $t\b0\par" }
+    elseif ($l -eq 'ENGLISH' -or $l -eq '한국어') { "\pard\sb120\sa60\keepn\b $t\b0\par" }
+    elseif ($l -match '^\([a-z]\)\s') { "\pard\li360\sa60 $t\par" }
+    else { "\pard\sa120 $t\par" }
+    [void]$rtf.Append($par + "`n")
+  }
+  [void]$rtf.Append('}' + "`n")
+  $rtfOut = Join-Path (Resolve-Path $OutDir).Path 'The_Awesome_EULA.rtf'
+  [IO.File]::WriteAllText($rtfOut, $rtf.ToString(), $utf8)
+  Write-Output ('OK {0} {1} bytes' -f $rtfOut, (Get-Item $rtfOut).Length)
+}

@@ -212,7 +212,39 @@ jobs:
           pkgbuild --root "$stage" --component-plist "$RUNNER_TEMP/component.plist" \
             --identifier com.example.atmosMixerPro.pkg --version "$version" --install-location /Applications \
             "$RUNNER_TEMP/component.pkg"
-          productbuild --package "$RUNNER_TEMP/component.pkg" "The_Awesome_v$version.pkg"
+          # 설치할 때 EULA 동의 화면을 띄운다(2026-11-30). --package가 속으로 만드는 것과 같은 distribution을 --synthesize로
+          # 만들고 <license>만 더한다. 문서는 macOS 판 RTF(make-legal-pdf.ps1 -Platform macos, ASIO·Microsoft 문구 없음).
+          eula_rtf=atmos_mixer_pro/macos/legal/The_Awesome_EULA.rtf
+          test -s "$eula_rtf"
+          if grep -qE 'ASIO|Steinberg|Microsoft|WebView2' "$eula_rtf"; then echo "::error::$eula_rtf has Windows-only text"; exit 1; fi
+          resources="$RUNNER_TEMP/pkgresources"
+          rm -rf "$resources" && mkdir -p "$resources"
+          cp "$eula_rtf" "$resources/The_Awesome_EULA.rtf"
+          productbuild --synthesize --package "$RUNNER_TEMP/component.pkg" "$RUNNER_TEMP/distribution.xml"
+          python3 - "$RUNNER_TEMP/distribution.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          path = sys.argv[1]
+          tree = ET.parse(path)
+          root = tree.getroot()
+          if root.find('license') is not None:
+              sys.exit('distribution.xml already has a license element')
+          lic = ET.Element('license', {'file': 'The_Awesome_EULA.rtf'})
+          lic.tail = root.text
+          root.insert(0, lic)
+          tree.write(path, encoding='utf-8', xml_declaration=True)
+          PY
+          cat "$RUNNER_TEMP/distribution.xml"
+          productbuild --distribution "$RUNNER_TEMP/distribution.xml" --resources "$resources" \
+            --package-path "$RUNNER_TEMP" "The_Awesome_v$version.pkg"
+          # 확인: pkg 안에 동의 화면 문서와 <license>가 있고, 앱 번들 Legal에 EULA PDF(add_legal.sh)가 있다.
+          check="$RUNNER_TEMP/pkgcheck"
+          rm -rf "$check"
+          pkgutil --expand "The_Awesome_v$version.pkg" "$check"
+          grep -q '<license file="The_Awesome_EULA.rtf"' "$check/Distribution"
+          cmp "$eula_rtf" "$check/Resources/The_Awesome_EULA.rtf"
+          test -s "$stage/The Awesome.app/Contents/Resources/Legal/The_Awesome_EULA.pdf"
+          ls -l "$stage/The Awesome.app/Contents/Resources/Legal"
           pkgutil --payload-files "The_Awesome_v$version.pkg" | head -5
           echo "MACOS_PKG=The_Awesome_v$version.pkg" >> "$GITHUB_ENV"
           shasum -a 256 "The_Awesome_v$version.pkg"
