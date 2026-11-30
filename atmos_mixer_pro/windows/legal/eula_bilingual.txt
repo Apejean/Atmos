@@ -129,10 +129,10 @@ This Agreement is provided in English and Korean. In the event of any inconsiste
 ENGLISH
 Licensor: The Awesome
 For licensing permissions, project deployment, distribution requests, or technical support, please use the official contact details designated by the Licensor.
-Legal contracting party: Sion Kim, sole proprietor trading as The Awesome.
+Legal contracting party: Sion Kim
 Official contact: theawesomehq@gmail.com
 한국어
 라이선스 제공자: The Awesome
 사용권 승인, 프로젝트 설치·납품, 배포 요청 또는 기술 지원에 관한 문의는 라이선스 제공자가 지정한 공식 연락처를 이용해 주시기 바랍니다.
-법적 계약 당사자: Sion Kim(The Awesome을 상호로 쓰는 개인사업자)
+법적 계약 당사자: Sion Kim
 공식 연락처: theawesomehq@gmail.com
