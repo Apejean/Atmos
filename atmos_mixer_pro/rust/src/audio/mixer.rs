@@ -147,6 +147,12 @@ pub struct AudioMixer {
     pub limiter_skip: bool,
     /// 리미터를 건너뛴 (채널 × 블록) 수. 시험이 실제로 건너뛰었는지, 벤치가 얼마나 건너뛰었는지 본다.
     pub limiter_skipped: u64,
+    /// 무음 채널의 채널 DSP 건너뛰기(설계 `docs/superpowers/specs/2026-11-29-silent-channel-dsp-skip-design.md` 4절 B).
+    /// 블록의 채널 입력이 모두 0이고 그 채널의 크로스오버·채널 DSP가 비었으면 둘 다 부르지 않고 쓰기 위치만 넘긴다.
+    /// 출력은 늘 처리할 때와 같다. 기본은 켬, 시험과 벤치가 끄고 비교한다. 서브 채널은 대상이 아니다.
+    pub dsp_skip: bool,
+    /// 채널 DSP를 건너뛴 (채널 × 블록) 수(시험·벤치용).
+    pub dsp_skipped: u64,
     pub temp_room_vols: Vec<f32>,
     pub temp_room_vols_target: Vec<f32>,
     pub temp_room_vols_start: Vec<f32>,
@@ -357,6 +363,8 @@ impl AudioMixer {
             limiters,
             limiter_skip: true,
             limiter_skipped: 0,
+            dsp_skip: true,
+            dsp_skipped: 0,
             temp_room_vols: vec![1.0; 4096],
             temp_room_vols_target: vec![1.0; 4096],
             temp_room_vols_start: vec![1.0; 4096],
@@ -929,6 +937,32 @@ impl AudioMixer {
             // 메인이 잘라낸 저역이 통째로 사라졌다(소리가 날카롭게 들렸다).
             if self.channel_is_sub.get(ch).copied().unwrap_or(false) {
                 continue;
+            }
+            // 무음 채널 DSP 건너뛰기(설계 `2026-11-29-silent-channel-dsp-skip-design.md` 4절 B): 채널 DSP와 크로스오버가
+            // 비었고 이 블록의 입력이 모두 0이면, 0을 넣어도 출력 0·상태 그대로라 부르지 않고 쓰기 위치만 넘긴다(서브로
+            // 보낼 저역도 0). 소리 나는 채널은 첫 판단(`is_idle`의 0 연속 카운터)에서 바로 빠진다. 할당 없음.
+            if self.dsp_skip
+                && self.channel_dsp[ch].is_idle()
+                && self.crossovers.get(ch).is_none_or(|x| x.is_idle())
+            {
+                let mut processed = 0usize;
+                let mut silent = true;
+                for frame in 0..frames {
+                    let sample_idx = frame * out_channels + ch;
+                    if sample_idx >= output.len() {
+                        break;
+                    }
+                    if output[sample_idx] != 0.0 {
+                        silent = false;
+                        break;
+                    }
+                    processed += 1;
+                }
+                if silent {
+                    self.channel_dsp[ch].skip_silent(processed);
+                    self.dsp_skipped += 1;
+                    continue;
+                }
             }
             // 이 채널의 저역을 받을 서브 = 자기 방의 서브(없으면 풀레인지).
             let route = self

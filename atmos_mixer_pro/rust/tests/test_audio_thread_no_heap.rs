@@ -258,3 +258,46 @@ fn 무음_채널의_리미터_건너뛰기는_힙을_건드리지_않는다() {
     assert_eq!(mixer.limiter_skipped, 4 * CH as u64, "무음 블록마다 모든 채널의 리미터를 건너뛰어야 한다");
     assert!(mixer.limiters.iter().take(CH).all(|l| l.is_idle()));
 }
+
+#[test]
+fn 반사_믹스가_0인_탭_건너뛰기와_믹스를_올릴_때_다시_데우기는_힙을_건드리지_않는다() {
+    use rust_lib_atmos_mixer_pro::audio::dsp::dsp_utils::ChannelDspState;
+    let mut dsp = ChannelDspState::new();
+    assert!(dsp.early_ref_skip);
+    for tap in dsp.taps.iter_mut() {
+        tap.target_delay_ms = 10.0;
+        tap.target_gain = 0.5;
+    }
+    let fs = FS as f32;
+    let ops = heap_ops(|| {
+        for n in 0..BLOCK * 4 {
+            dsp.process((n as f32 * 0.05).sin(), fs);
+        }
+        dsp.target_early_ref_mix = 0.3;
+        for n in 0..BLOCK * 4 {
+            dsp.process((n as f32 * 0.05).sin(), fs);
+        }
+    });
+    assert_eq!(ops, 0, "반사 탭 건너뛰기·다시 데우기가 힙을 건드렸다");
+    assert_eq!(dsp.early_ref_skipped, (BLOCK * 4) as u64, "믹스 0인 동안만 건너뛰어야 한다");
+}
+
+#[test]
+fn 무음_채널의_채널_dsp_건너뛰기는_힙을_건드리지_않는다() {
+    let mut mixer = mixer();
+    assert!(mixer.dsp_skip, "채널 DSP 건너뛰기는 기본으로 켜져 있어야 한다");
+    assert!(
+        mixer.channel_dsp.iter().take(CH).all(|d| d.is_idle()),
+        "새 채널 DSP는 비어 있으니 처음부터 건너뛸 수 있어야 한다"
+    );
+    let mut temp = vec![0.0f32; BLOCK * CH];
+    let mut data = vec![0.0f32; BLOCK * CH];
+    let ops = heap_ops(|| {
+        for _ in 0..4 {
+            AudioEngine::render_block(&mut mixer, &mut temp, &mut data, CH, CH);
+        }
+    });
+    assert_eq!(ops, 0, "무음 블록에서 채널 DSP를 건너뛰다가 힙을 건드렸다");
+    assert!(data.iter().all(|&s| s == 0.0));
+    assert_eq!(mixer.dsp_skipped, 4 * CH as u64, "무음 블록마다 모든 채널의 DSP를 건너뛰어야 한다");
+}

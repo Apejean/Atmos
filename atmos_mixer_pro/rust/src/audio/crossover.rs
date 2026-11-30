@@ -100,6 +100,16 @@ impl LinkwitzRiley24 {
         let v1 = self.lpf1.process(input);
         self.lpf2.process(v1)
     }
+
+    /// 0을 넣으면 출력도 0이고 상태도 바뀌지 않는가: 필터 상태가 모두 0이고 주파수가 목표에 닿아 있다
+    /// (무음 채널 DSP 건너뛰기 판단용, 설계 `2026-11-29-silent-channel-dsp-skip-design.md` 4절 B).
+    pub fn is_idle(&self) -> bool {
+        self.crossover_freq == self.target_freq
+            && self.hpf1.is_zero()
+            && self.hpf2.is_zero()
+            && self.lpf1.is_zero()
+            && self.lpf2.is_zero()
+    }
 }
 
 impl Default for LinkwitzRiley24 {
