@@ -33,7 +33,7 @@ fn test_room_clear_spam_no_duplicate() {
                 .unwrap()
                 .as_nanos() as u64;
             GLOBAL_STATE.add_playing_track(instance_id, next_track_id.clone());
-            let _ = GLOBAL_STATE.command_sender.send(
+            let _ = GLOBAL_STATE.send_command(
                 rust_lib_atmos_mixer_pro::api::simple::build_play_track_command(
                     instance_id,
                     rust_lib_atmos_mixer_pro::common::utils::hash_id("next_room"),
@@ -87,7 +87,7 @@ fn test_system_reset_theme_start_glitch() {
             let _ = api_set_active_room(Some("room_1".to_string()));
             let instance_id = i as u64;
             GLOBAL_STATE.add_playing_track(instance_id, "theme_bgm".to_string());
-            let _ = GLOBAL_STATE.command_sender.send(
+            let _ = GLOBAL_STATE.send_command(
                 rust_lib_atmos_mixer_pro::api::simple::build_play_track_command(
                     instance_id,
                     rust_lib_atmos_mixer_pro::common::utils::hash_id("room_1"),

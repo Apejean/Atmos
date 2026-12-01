@@ -49,11 +49,14 @@ pub struct GroupStart {
     pub id: u64,
     /// 디스크 트랙마다 "첫 묶음을 링에 넣었다" 표시(DiskStreamer). 메모리 트랙은 처음부터 준비돼 있어 없다.
     pub ready: Vec<Arc<AtomicBool>>,
+    /// 큐에 넣은 재생(인스턴스 id, 트랙 id). 그룹 시작·취소가 가득 찬 큐에 거절되면 이 트랙들은 대기로 남아 시작되지
+    /// 않으므로 재생 목록에서 뺀다(명령 채널 고정 크기 설계 5.2).
+    pub sent: Vec<(u64, String)>,
 }
 
 impl GroupStart {
     pub fn new() -> Self {
-        Self { id: NEXT_GROUP_ID.fetch_add(1, Ordering::SeqCst), ready: Vec::new() }
+        Self { id: NEXT_GROUP_ID.fetch_add(1, Ordering::SeqCst), ready: Vec::new(), sent: Vec::new() }
     }
 }
 
@@ -126,7 +129,17 @@ pub fn play_group_outcome(plan: &[(String, String, f64)], epoch: u64) -> GroupOu
         GLOBAL_STATE.log("그룹 시작: 준비하는 사이 정지가 들어와 시작하지 않는다".to_string());
         AudioCommand::CancelGroup { group_id: group.id }
     };
-    let _ = GLOBAL_STATE.command_sender.send(cmd);
+    if let Err(rejected) = GLOBAL_STATE.send_command(cmd) {
+        // 큐가 가득 차 그룹 시작·취소가 거절됐다(엔진이 큐를 비우지 못하는 중). 대기로 보낸 트랙은 시작되지 않으므로
+        // 재생 목록에서 빼고 실패로 돌려준다 — 남기면 화면은 "재생 중"이고 루프는 중복 재생 막기에 걸려 다시 틀어도
+        // 나지 않는다. 믹서에 남은 대기 인스턴스는 다음 정지·엔진 재시작 때 정리된다.
+        GLOBAL_STATE.log(format!("그룹 시작: 명령 큐가 가득 차 그룹을 시작하지 못했다(트랙 {}개)", group.sent.len()));
+        for (instance_id, track_id) in &group.sent {
+            GLOBAL_STATE.remove_playing_track(*instance_id);
+            failed.push((track_id.clone(), AtmosError::from(rejected.clone())));
+        }
+        return GroupOutcome { failed, started: false };
+    }
     GroupOutcome { failed, started }
 }
 

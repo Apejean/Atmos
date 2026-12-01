@@ -232,18 +232,12 @@ impl AudioMixer {
     /// `tests/test_binaural_channel_azimuth.rs`).
     pub fn new(sample_rate: u32, channels: usize, block_size: usize, gc_sender: crossbeam_channel::Sender<SoundInstance>, analysis_tx: Option<rtrb::Producer<f32>>) -> Self {
         let (buf_gc_tx, buf_gc_rx) = crossbeam_channel::bounded::<Vec<f32>>(65536);
-        std::thread::spawn(move || {
-            while let Ok(_buf) = buf_gc_rx.recv() {
-                // Buffer is dropped here in a background thread, preventing heap deallocation in the audio thread
-            }
-        });
+        // 잠들어 기다리지 않는다(audio::gc). 버퍼는 이 스레드에서 풀린다(콜백에서 풀지 않게).
+        crate::audio::gc::spawn_gc_thread(buf_gc_rx, drop);
 
         let (spatial_gc_tx, spatial_gc_rx) = crossbeam_channel::bounded::<SpatialGarbage>(1024);
-        std::thread::spawn(move || {
-            while let Ok(_garbage) = spatial_gc_rx.recv() {
-                // Vecs drop here, preventing OS allocations in the audio thread
-            }
-        });
+        // 잠들어 기다리지 않는다(audio::gc). 옛 표·EQ 등 Vec은 이 스레드에서 풀린다.
+        crate::audio::gc::spawn_gc_thread(spatial_gc_rx, drop);
 
         let mut instances = Vec::with_capacity(4096);
         for _ in 0..4096 {

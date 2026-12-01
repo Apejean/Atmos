@@ -2,6 +2,7 @@ pub mod channel_names;
 #[cfg(target_os = "macos")]
 pub mod coreaudio_fallback;
 pub mod engine;
+pub mod gc;
 pub mod mixer;
 pub mod player;
 pub mod route;

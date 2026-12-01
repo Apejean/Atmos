@@ -23,7 +23,11 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 pub struct GlobalEngineState {
-    pub command_sender: crossbeam_channel::Sender<AudioCommand>,
+    /// 오디오 콜백으로 가는 명령 큐. 보내는 쪽은 숨기고 `send_command`·`send_event`로만 넣는다(blocking `send`가 생기면
+    /// 콜백의 `try_recv`가 잠금을 잡을 수 있다, 명령 채널 고정 크기 설계 4절).
+    command_queue: crate::core::command_queue::CommandQueue,
+    command_drop_log: crate::core::command_queue::DropLog,
+    /// 받는 쪽. 오디오 콜백과 재시작 비우기(`restart_resume`)가 `try_recv`로만 쓴다.
     pub command_receiver: crossbeam_channel::Receiver<AudioCommand>,
 
     pub active_room_id: RwLock<Option<String>>,
@@ -122,7 +126,11 @@ impl Default for GlobalEngineState {
 
 impl GlobalEngineState {
     pub fn new() -> Self {
-        let (sender, receiver) = crossbeam_channel::unbounded();
+        let command_queue = crate::core::command_queue::CommandQueue::new(
+            crate::core::command_queue::COMMAND_QUEUE_CAPACITY,
+            crate::core::command_queue::EVENT_RESERVE,
+        );
+        let command_receiver = command_queue.receiver();
 
         let mut vu = Vec::with_capacity(4096);
         let mut enabled = Vec::with_capacity(4096);
@@ -137,8 +145,9 @@ impl GlobalEngineState {
             AtomicU32::new(0),
         ];
         Self {
-            command_sender: sender,
-            command_receiver: receiver,
+            command_queue,
+            command_drop_log: crate::core::command_queue::DropLog::new(),
+            command_receiver,
             active_room_id: RwLock::new(None),
             theme_started: AtomicBool::new(false),
             cleared_room_ids: RwLock::new(Vec::new()),
@@ -295,6 +304,37 @@ impl GlobalEngineState {
     /// 흔들리지 않는다. 오디오 콜백에서 불러도 된다(할당·잠금 없음).
     pub fn monotonic_ms(&self) -> u64 {
         self.clock_anchor.elapsed().as_millis() as u64 + 1
+    }
+
+    /// 오디오 콜백에 명령을 보낸다. 절대 기다리지 않는다. 등급은 명령 종류로 정한다(`AudioCommand::class`). 상태·위치
+    /// 명령을 버린 것은 호출한 쪽에 오류가 아니고, 사건(재생·정지 등)을 넣지 못하면 `Err(QueueFull)`이다(설계 5.2).
+    pub fn send_command(&self, cmd: AudioCommand) -> Result<(), crate::core::command_queue::CommandRejected> {
+        let class = cmd.class();
+        self.send_classified(cmd, class)
+    }
+
+    /// 사건 등급으로 보낸다. 재생 경로가 `PlayTrack`과 함께 보내는 방 음량처럼, 보내는 경로가 등급을 정할 때 쓴다.
+    pub fn send_event(&self, cmd: AudioCommand) -> Result<(), crate::core::command_queue::CommandRejected> {
+        self.send_classified(cmd, crate::core::command_queue::CommandClass::Event)
+    }
+
+    fn send_classified(
+        &self,
+        cmd: AudioCommand,
+        class: crate::core::command_queue::CommandClass,
+    ) -> Result<(), crate::core::command_queue::CommandRejected> {
+        use crate::core::command_queue::{CommandClass, DropKind, Sent};
+        let engine_active = crate::api::simple::ENGINE_ACTIVE.load(Ordering::SeqCst);
+        let result = self.command_queue.send(cmd, class, engine_active);
+        let kind = match (&result, class) {
+            (Ok(Sent::Dropped), CommandClass::State) => Some(DropKind::StateDropped),
+            (Err(_), _) => Some(DropKind::EventRejected),
+            _ => None,
+        };
+        if let Some(line) = kind.and_then(|k| self.command_drop_log.note(k, self.monotonic_ms())) {
+            self.log(line);
+        }
+        result.map(|_| ())
     }
 
     pub fn log(&self, msg: String) {

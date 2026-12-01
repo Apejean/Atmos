@@ -400,17 +400,16 @@ impl AudioEngine {
 
         let (gc_tx, gc_rx) =
             crossbeam_channel::bounded::<crate::audio::player::SoundInstance>(8192);
-        std::thread::spawn(move || {
-            while let Ok(dropped) = gc_rx.recv() {
-                // Instance is dropped here in a background thread, preventing GC in audio thread.
-                if crate::core::state::debug_flags::trace_cmd() {
-                    eprintln!(
-                        "[CMD] 인스턴스 정리 track={} instance={}",
-                        dropped.track_id_str, dropped.instance_id
-                    );
-                }
-                crate::core::state::GLOBAL_STATE.remove_playing_track(dropped.instance_id);
+        // 잠들어 기다리지 않는다(audio::gc — 잠든 받는 쪽이 있으면 콜백의 try_send가 잠금을 잡는다).
+        crate::audio::gc::spawn_gc_thread(gc_rx, |dropped: crate::audio::player::SoundInstance| {
+            // Instance is dropped here in a background thread, preventing GC in audio thread.
+            if crate::core::state::debug_flags::trace_cmd() {
+                eprintln!(
+                    "[CMD] 인스턴스 정리 track={} instance={}",
+                    dropped.track_id_str, dropped.instance_id
+                );
             }
+            crate::core::state::GLOBAL_STATE.remove_playing_track(dropped.instance_id);
         });
 
         // 분석 스레드(analysis_thread)는 프로듀서(mixer.process)가 실제로 링버퍼에 쓰는
@@ -1057,7 +1056,7 @@ impl AudioEngine {
                         // 않으면서 콜백 안에서 할당·해제만 했다(3법칙 1).
                     }
                 }
-                AudioCommand::UpdateSoundSourcePosition { sound_id, x, y, z } => {
+                AudioCommand::UpdateSoundSourcePosition { create_trajectory, x, y, z } => {
                     let point = crate::common::config::Point3D {
                         x,
                         y,
@@ -1065,7 +1064,7 @@ impl AudioEngine {
                         ..Default::default()
                     };
                     // If it's the global trajectory ID we update it
-                    if sound_id == "global_trajectory" || sound_id == "trajectory" {
+                    if create_trajectory {
                         if let Some(traj) = &mut mixer.trajectory {
                             traj.current_position = point;
                         } else {
