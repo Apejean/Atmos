@@ -434,6 +434,9 @@ class TuningStateNotifier extends Notifier<Map<int, ChannelTuningState>>
           // 채로 시작한다(예전에는 동기화할 때마다 줄 종류로 다시 정해, 끈 링크가 앱을 켤 때마다 다시 켜졌다).
           isStereoLinked:
               existing?.isStereoLinked ?? config.stereoConfigs.containsKey(chKey),
+          // 튜닝 잠금도 사용자 스위치다 — config.json에 없으므로 들고 있던 값을 지킨다. 예전에는 빠져 있어 동기화(앱 시작·
+          // 설정 변경 때마다)가 잠금을 풀었고, 풀린 채널을 자동 계산이 덮어 EQ·게인이 되돌아갔다(2026-12-01 현장).
+          isTuningLocked: existing?.isTuningLocked ?? false,
         );
       }
     }
